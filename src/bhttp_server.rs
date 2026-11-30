@@ -228,6 +228,14 @@ impl Session {
         if seq < upload.next_seq {
             return Ok(());
         }
+        // Alguns clientes usam o frame UPLOAD seq=0 vazio apenas para
+        // registrar a sessão e iniciam os dados em seq=1. Como o registro é
+        // tratado fora de write_upload, aceite essa convenção sem bloquear a
+        // fila esperando um payload seq=0 que nunca virá. A convenção antiga,
+        // com dados iniciando em seq=0, continua válida.
+        if upload.next_seq == 0 && seq == 1 && upload.pending.is_empty() {
+            upload.next_seq = 1;
+        }
         upload.pending.entry(seq).or_insert(payload);
         loop {
             let next_seq = upload.next_seq;
@@ -1094,6 +1102,26 @@ mod tests {
         drop(client);
         target.await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_data_can_start_at_seq_one_after_registration() {
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = ssh_listener.local_addr().unwrap().to_string();
+        let target = tokio::spawn(async move {
+            let (mut stream, _) = ssh_listener.accept().await.unwrap();
+            let mut bytes = [0u8; 5];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"hello");
+        });
+
+        let server = BhttpServer::new(target_addr);
+        let session = server.get_or_create_session([0x73; 16]).await;
+        session
+            .write_upload(1, b"hello".to_vec(), &server.target_addr)
+            .await
+            .unwrap();
+        target.await.unwrap();
     }
 
     #[tokio::test]
