@@ -32,6 +32,7 @@ async fn main() -> Result<(), Error> {
     let bypass_enabled = bypass_enabled_for_port(port);
     let multiprotocol_enabled = multiprotocol_enabled_for_port(port);
     let hcr_enabled = hcr_enabled_for_port(port);
+    let tls_enabled = has_arg("-t") || !has_arg("--no-tls");
     let bhttp_enabled = bhttp_enabled_for_port(port) && multiprotocol_enabled;
     let ssh_only = has_arg("-ssh");
     let quic_port = get_quic_port();
@@ -82,6 +83,7 @@ async fn main() -> Result<(), Error> {
         bypass_enabled,
         multiprotocol_enabled,
         hcr_enabled,
+        tls_enabled,
         bhttp_enabled,
         bhttp_backend,
     )
@@ -96,6 +98,7 @@ async fn start_http(
     bypass_enabled: bool,
     multiprotocol_enabled: bool,
     hcr_enabled: bool,
+    tls_enabled: bool,
     bhttp_enabled: bool,
     bhttp_backend: bhttp_server::BhttpServer,
 ) {
@@ -116,6 +119,7 @@ async fn start_http(
                         bypass_enabled,
                         multiprotocol_enabled,
                         hcr_enabled,
+                        tls_enabled,
                         bhttp_enabled,
                         &bhttp_backend,
                     )
@@ -137,6 +141,7 @@ async fn handle_client_protocol(
     bypass_enabled: bool,
     multiprotocol_enabled: bool,
     hcr_enabled: bool,
+    tls_enabled: bool,
     bhttp_enabled: bool,
     bhttp_backend: &bhttp_server::BhttpServer,
 ) -> Result<(), Error> {
@@ -172,6 +177,13 @@ async fn handle_client_protocol(
             bhttp_backend,
         )
         .await;
+    }
+
+    if tls_enabled && peek_tls_client_hello(&client_stream).await? {
+        println!("[TLS] ClientHello detectado; iniciando passthrough para SSH/VPN local");
+        return tls::handle_tls(client_stream)
+            .await
+            .map_err(|e| Error::new(ErrorKind::Other, e.to_string()));
     }
 
     if bypass_enabled {
@@ -311,47 +323,13 @@ async fn handle_bypass_http_client(client_stream: TcpStream, status: &str) -> Re
     handle_legacy_http_tunnel(client_stream, status, true, true).await
 }
 
-/// Handler original da opção 1, mantido sem as mudanças de multiprotocolo.
+/// Opção 1: handler HTTP legado compatível com o Azpro.
 async fn handle_client(
-    mut client_stream: TcpStream,
+    client_stream: TcpStream,
     status: &str,
     ssh_only: bool,
 ) -> Result<(), Error> {
-    // Opção 1: fluxo compatível com o WZPRO, sem o segundo 101 do
-    // multiprotocolo.
-    relay::tune_tcp_stream(&client_stream);
-    client_stream.set_nodelay(true)?;
-    client_stream
-        .write_all(option_one_initial_response())
-        .await?;
-
-    handle_client_after_initial(client_stream, status, ssh_only).await
-}
-
-async fn handle_client_after_initial(
-    mut client_stream: TcpStream,
-    status: &str,
-    ssh_only: bool,
-) -> Result<(), Error> {
-    // O handshake inicial já foi enviado pela opção 1 ou pelo caminho HCR
-    // combinado; não o envie novamente.
-    let mut buffer = [0u8; 1024];
-    let _ = client_stream.read(&mut buffer).await?;
-    client_stream
-        .write_all(&option_one_followup(status))
-        .await?;
-
-    let addr_proxy = if ssh_only {
-        "127.0.0.1:22"
-    } else {
-        match timeout(Duration::from_millis(200), peek_stream(&client_stream)).await {
-            Ok(Ok(data)) if data.contains("SSH") || data.is_empty() => "127.0.0.1:22",
-            Ok(_) => "127.0.0.1:1194",
-            Err(_) => "127.0.0.1:22",
-        }
-    };
-    println!("[HTTP] Backend selecionado: {}", addr_proxy);
-    relay_to_backend_legacy(client_stream, addr_proxy).await
+    handle_legacy_http_tunnel(client_stream, status, ssh_only, false).await
 }
 
 async fn handle_multiprotocol_http_client(
@@ -426,14 +404,6 @@ async fn handle_multiprotocol_http_tunnel(
 
 fn http_status_response(code: u16, status: &str) -> Vec<u8> {
     format!("HTTP/1.1 {code} {status}\r\n\r\n").into_bytes()
-}
-
-fn option_one_initial_response() -> &'static [u8] {
-    b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
-}
-
-fn option_one_followup(status: &str) -> Vec<u8> {
-    format!("HTTP/1.1 200 {status}\r\n\r\n").into_bytes()
 }
 
 #[cfg(target_os = "linux")]
@@ -760,9 +730,8 @@ mod tests {
     use super::{
         bhttp_enabled_in, bypass_enabled_in, detect_multiprotocol_route,
         detect_multiprotocol_route_with_bhttp, find_http_header_end, handle_client_protocol,
-        hcr_enabled_in, http_handshake_followup, http_status_response, multiprotocol_enabled_in,
-        option_one_followup, option_one_initial_response, strip_http_decoy_prefix,
-        MultiprotocolRoute, Protocol,
+        hcr_enabled_in, http_handshake_followup, http_legacy_followup, http_status_response,
+        multiprotocol_enabled_in, strip_http_decoy_prefix, MultiprotocolRoute, Protocol,
     };
     use std::path::Path;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -831,13 +800,52 @@ mod tests {
     }
 
     #[test]
-    fn option_one_uses_wzpro_single_101_then_200_handshake() {
+    fn option_one_uses_azpro_legacy_single_101_then_200_handshake() {
         assert_eq!(
-            option_one_initial_response(),
-            b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+            http_status_response(101, "Aznet"),
+            b"HTTP/1.1 101 Aznet\r\n\r\n"
         );
-        assert_eq!(option_one_followup("Aznet"), b"HTTP/1.1 200 Aznet\r\n\r\n");
+        assert_eq!(http_legacy_followup("Aznet"), b"HTTP/1.1 200 Aznet\r\n\r\n");
     }
+
+    #[tokio::test]
+    async fn option_one_route_sends_azpro_handshake_before_backend_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bhttp_backend = super::bhttp_server::BhttpServer::new("127.0.0.1:22");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = handle_client_protocol(
+                stream,
+                "Aznet",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &bhttp_backend,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut first_response = [0u8; 22];
+        client.read_exact(&mut first_response).await.unwrap();
+        assert_eq!(&first_response, b"HTTP/1.1 101 Aznet\r\n\r\n");
+
+        client.write_all(b"initial client payload").await.unwrap();
+        let mut second_response = [0u8; 22];
+        client.read_exact(&mut second_response).await.unwrap();
+        assert_eq!(&second_response, b"HTTP/1.1 200 Aznet\r\n\r\n");
+
+        drop(client);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("opção 1 deve concluir a tentativa de relay")
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn hcr_enabled_option_one_sends_101_before_client_payload() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -853,6 +861,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 &bhttp_backend,
             )
             .await;
@@ -864,11 +873,27 @@ mod tests {
             .await
             .expect("a opção 1 deve responder antes do payload HCR")
             .unwrap();
-        assert!(response[..bytes].starts_with(option_one_initial_response()));
+        assert!(response[..bytes].starts_with(b"HTTP/1.1 101 @Azpro\r\n\r\n"));
 
         drop(client);
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn tls_client_hello_detection_peeks_without_consuming_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(super::peek_tls_client_hello(&stream).await.unwrap());
+            let mut payload = [0u8; 3];
+            stream.peek(&mut payload).await.unwrap()
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+        assert_eq!(server.await.unwrap(), 3);
     }
 
     #[tokio::test]

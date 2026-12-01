@@ -4,6 +4,7 @@
 - BHTTP: aplica limites e backpressure nos buffers de download/upload, limita a fila de reordenação, aceita payload iniciado em sequence 1, recupera conexão SSH após recusa transitória e protege sessões ativas.
 - BHTTP: preserva framing, janelas e timeouts compatíveis; adiciona regressões para buffers, upload/download, sequence 1 e retry SSH.
 - Menu: instala o comando `/usr/local/bin/bpro`, atualiza a partir de `CT40-77/Bpro` e remove o link `bpro` na desinstalação.
+- Opção 1: restaura o handshake HTTP legado do Azpro e o passthrough TLS ClientHello quando `-t` está ativo; não altera o HCR existente nem os fluxos BHTTP/multiprotocolo da opção 7.
 
 ## Próxima versão - HCR e BHTTP na opção 7
 - Novo: tecla **B** na opção 7 abre o seletor BHTTP por porta; o marcador `bhttp-<porta>.enabled` é independente do HCR, e o encaminhamento BHTTP só é ativado com o multiprotocolo ON na mesma porta.
